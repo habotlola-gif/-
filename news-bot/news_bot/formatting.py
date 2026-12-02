@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from html import escape
 
-from .analyzer import Digest
-from .collector import Post
+from .models import Digest, Post
 
 TG_LIMIT = 4000  # с запасом от лимита Telegram в 4096
 

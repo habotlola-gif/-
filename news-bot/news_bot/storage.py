@@ -1,68 +1,109 @@
-"""Список каналов, интересы и время последнего дайджеста — в одном JSON-файле."""
+"""Настройки хранятся прямо в Telegram — в закреплённом сообщении в чате с ботом.
+
+Поэтому серверу не нужен ни диск, ни база данных: бесплатный хостинг может
+сколько угодно перезапускать бота, настройки и вход в аккаунт не потеряются.
+Ключ входа лежит там только в зашифрованном виде, а ключ шифрования — только
+на сервере, так что сам по себе текст сообщения бесполезен.
+"""
 
 from __future__ import annotations
 
-import json
-from dataclasses import asdict, dataclass, field
-from datetime import datetime
-from pathlib import Path
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from html import escape
 
-DEFAULT_INTERESTS = (
-    "Важные и неожиданные новости: технологии и ИИ, наука, экономика и деньги, "
-    "крупные события в мире и в России. Конкретика, цифры, первоисточники. "
-    "Не интересно: реклама, розыгрыши, гороскопы, мотивационные посты, "
-    "самопиар каналов, пересказ одного и того же без новых фактов."
-)
+from aiogram import Bot
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+
+log = logging.getLogger(__name__)
+
+MARK = "⚙️ Настройки подборки"
+_CHECKED = "Проверено:"
+_SESSION = "🔒 Ключ входа (зашифрован):"
+_INTERESTS = "Интересы:"
+_TIME_FMT = "%Y-%m-%d %H:%M UTC"
+MAX_INTERESTS_LEN = 1000
 
 
 @dataclass
-class State:
-    # "@username" или числовой id вида "-100123..." для приватных каналов
-    channels: list[str] = field(default_factory=list)
-    interests: str = DEFAULT_INTERESTS
-    last_run: str | None = None  # ISO-время последнего дайджеста «с прошлого раза»
-
-    @property
-    def last_run_dt(self) -> datetime | None:
-        return datetime.fromisoformat(self.last_run) if self.last_run else None
+class ChatState:
+    interests: str = ""
+    last_run: datetime | None = None
+    session_enc: str = ""  # зашифрованная сессия Telethon
+    message_id: int | None = None  # id закреплённого сообщения с настройками
 
 
-class Storage:
-    def __init__(self, path: Path):
-        self.path = path
-        self.state = self._load()
+def render(state: ChatState) -> str:
+    checked = state.last_run.strftime(_TIME_FMT) if state.last_run else "ещё не было"
+    lines = [
+        f"{MARK} — не открепляйте и не удаляйте это сообщение, бот хранит в нём ваши настройки",
+        f"{_CHECKED} {checked}",
+    ]
+    if state.session_enc:
+        lines.append(f"{_SESSION} {state.session_enc}")
+    lines.append(f"{_INTERESTS}\n{escape(state.interests or '—')}")
+    return "\n".join(lines)
 
-    def _load(self) -> State:
-        if not self.path.exists():
-            return State()
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
-        known = {k: v for k, v in raw.items() if k in State.__dataclass_fields__}
-        return State(**known)
 
-    def save(self) -> None:
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(asdict(self.state), ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+def parse(text: str) -> ChatState:
+    state = ChatState()
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith(_CHECKED):
+            try:
+                state.last_run = datetime.strptime(line[len(_CHECKED):].strip(), _TIME_FMT).replace(tzinfo=timezone.utc)
+            except ValueError:
+                state.last_run = None
+        elif line.startswith(_SESSION):
+            state.session_enc = line[len(_SESSION):].strip()
+        elif line.startswith(_INTERESTS):
+            interests = "\n".join(lines[i + 1 :]).strip()
+            state.interests = "" if interests == "—" else interests
+            break
+    return state
 
-    def add_channel(self, ref: str) -> bool:
-        if ref.lower() in (c.lower() for c in self.state.channels):
-            return False
-        self.state.channels.append(ref)
-        self.save()
-        return True
 
-    def remove_channel(self, ref: str) -> bool:
-        for c in self.state.channels:
-            if c.lower() == ref.lower():
-                self.state.channels.remove(c)
-                self.save()
-                return True
-        return False
+class ChatStore:
+    def __init__(self, bot: Bot):
+        self.bot = bot
+        self._cache: dict[int, ChatState] = {}
 
-    def set_interests(self, text: str) -> None:
-        self.state.interests = text
-        self.save()
+    async def get(self, chat_id: int) -> ChatState:
+        if chat_id in self._cache:
+            return self._cache[chat_id]
+        state = ChatState()
+        try:
+            chat = await self.bot.get_chat(chat_id)
+            pinned = chat.pinned_message
+            if (
+                pinned is not None
+                and pinned.text
+                and pinned.text.startswith(MARK)
+                and pinned.from_user is not None
+                and pinned.from_user.id == self.bot.id
+            ):
+                state = parse(pinned.text)
+                state.message_id = pinned.message_id
+        except TelegramAPIError:
+            log.exception("Не удалось прочитать настройки чата %s", chat_id)
+        self._cache[chat_id] = state
+        return state
 
-    def set_last_run(self, when: datetime) -> None:
-        self.state.last_run = when.isoformat()
-        self.save()
+    async def save(self, chat_id: int, state: ChatState) -> None:
+        self._cache[chat_id] = state
+        text = render(state)
+        if state.message_id:
+            try:
+                await self.bot.edit_message_text(text, chat_id=chat_id, message_id=state.message_id)
+                return
+            except TelegramBadRequest as e:
+                if "not modified" in str(e).lower():
+                    return
+                log.info("Сообщение с настройками пропало (%s), создаю новое", e)
+        message = await self.bot.send_message(chat_id, text, disable_notification=True)
+        state.message_id = message.message_id
+        try:
+            await self.bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
+        except TelegramAPIError:
+            log.exception("Не удалось закрепить сообщение с настройками")

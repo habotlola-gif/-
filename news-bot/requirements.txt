@@ -2,3 +2,5 @@ aiogram>=3.33,<4
 telethon>=1.46,<2
 openai>=3.57,<4
 python-dotenv>=1.2
+cryptography>=45
+segno>=1.6

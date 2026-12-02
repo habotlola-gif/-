@@ -1,0 +1,20 @@
+# Бесплатный хостинг бота на Render: https://render.com/deploy?repo=https://github.com/habotlola-gif/-
+# При создании Render спросит BOT_TOKEN, TG_API_ID и TG_API_HASH. SESSION_KEY он сгенерирует сам.
+services:
+  - type: web
+    name: tg-digest-bot
+    runtime: python
+    plan: free
+    rootDir: news-bot
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m news_bot
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: TG_API_ID
+        sync: false
+      - key: TG_API_HASH
+        sync: false
+      - key: SESSION_KEY
+        generateValue: true
